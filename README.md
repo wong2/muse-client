@@ -148,10 +148,11 @@ await client.sendMessage('What is in this picture?', { images: [file] });
 ```
 
 `images` has type `readonly ImageInput[]`, where `ImageInput` is
-`File | ImageAttachment`. You can mix both types in the same request. If a File's
-`type` is empty, the SDK infers it from common image extensions (JPEG, PNG, WebP,
-GIF, AVIF, BMP, HEIC, HEIF, TIFF). For other extensions, set an `image/*` MIME type
-when creating the File. Actual format acceptance depends on the Muse service.
+`File | ImageAttachment`. You can mix both types in the same request. Supported
+formats are JPEG, PNG, GIF and WebP, with a maximum of **2 MiB per image**.
+If a File's `type` is empty, the SDK infers it from `.jpg`, `.jpeg`, `.png`, `.gif`
+or `.webp`. For other extensions, set one of those formats' MIME types when
+creating the File. Other formats, including HEIC and AVIF, must be converted first.
 
 For raw bytes, use `ImageAttachment`:
 
@@ -175,17 +176,16 @@ const acknowledgement = await client.sendMessage('', { images });
 
 `data` contains raw `Uint8Array` or `Buffer` bytes; the SDK base64-encodes them.
 It does not fetch URLs, read paths, or resize images. Supply the correct `mimeType`
-and a non-empty `filename`. Empty images and non-image MIME types are rejected.
-The total JSON request (including base64, text, and metadata) is limited to
-255 KiB, reserving 1 KiB for the transport envelope within Muse's 256 KiB limit.
-Base64 adds roughly one third to the image size, so aim below 190 KiB of image
-data in total, with additional room for text and metadata.
+and a non-empty `filename`. Empty images and unsupported MIME types are rejected.
+The SDK limits the total JSON request (including base64, text, and metadata) to
+4 MiB. Base64 adds roughly one third to the image size, so multiple images must
+also fit that aggregate limit. Requests larger than 64 KiB are uploaded in
+16 KiB body chunks; the transport's per-message limit does not cap the whole image.
 
-This uses `/chat/stream` file and text `items`, as demonstrated in upstream
-[PR #197](https://github.com/facebookincubator/muse-gadget-sdk/pull/197) and
-[PR #219](https://github.com/facebookincubator/muse-gadget-sdk/pull/219). The text
+This follows `/chat/stream` image and text `items` in the merged upstream
+[PR #197](https://github.com/facebookincubator/muse-gadget-sdk/pull/197). The text
 is also included as an item because Muse ignores the top-level `message` when
-images are attached. Image items are not yet a documented Muse API contract.
+images are attached.
 
 For custom event loops, `MuseTurn` exposes the tracking state separately:
 

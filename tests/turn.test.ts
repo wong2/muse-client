@@ -61,6 +61,35 @@ test('shared status from other requests cannot finish or stall the current turn'
   assert.equal(turn.complete(turn.lastActivity + 3000), true);
 });
 
+test('an explicit foreign parent overrides matching reply and task IDs in shared status events', () => {
+  const turn = shared();
+  turn.feed(reply('Answer'));
+  turn.feed(event('task.status', { task_id: 't1', reply_to_message_id: 'u1', status: 'running' }));
+  const lastActivity = turn.lastActivity;
+  for (const parentKey of ['reply_to_message_id', 'parent_message_id']) {
+    for (const name of ['task.status', 'agent.status']) {
+      for (const status of ['completed', 'running']) {
+        assert.deepEqual(turn.feed(event(name, {
+          message_id: 'r1', task_id: 't1', [parentKey]: 'other', status,
+          activity_code: status === 'completed' ? 'idle' : 'working',
+        })), []);
+        assert.equal(turn.lastActivity, lastActivity);
+        assert.equal(turn.busy, true);
+        assert.equal(turn.taskFinished, false);
+      }
+    }
+  }
+  // A parent pointing at our bound reply remains a valid link.
+  assert.deepEqual(turn.feed(event('task.status', {
+    task_id: 't1', parent_message_id: 'r1', status: 'completed',
+  })), [{ type: 'task-finished' }]);
+  assert.equal(turn.complete(), true);
+  assert.deepEqual(turn.feed(event('agent.status', {
+    message_id: 'r1', reply_to_message_id: 'other', activity_code: 'working',
+  })), []);
+  assert.equal(turn.complete(), true);
+});
+
 test('completion waits for every reply and a terminal task or quiet period', () => {
   const turn = shared();
   assert.equal(turn.complete(turn.lastActivity + 60000), false);

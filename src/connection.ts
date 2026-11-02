@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import { MuseError, MuseHttpError, MuseProtocolError } from './errors.js';
 import { CipherState, NoiseInitiator } from './noise/crypto.js';
-import { FrameAssembler, frameChunks, requestFrame, resetFrame, responseFrame } from './noise/wire.js';
+import { FrameAssembler, frameChunks, requestFrame, bodyChunkFrame, resetFrame, responseFrame } from './noise/wire.js';
 
 class BodyQueue implements AsyncIterable<Buffer> {
   private chunks: Buffer[] = [];
@@ -34,8 +34,11 @@ class BodyQueue implements AsyncIterable<Buffer> {
   }
 }
 
-// Leave room for the request envelope within Muse's 256 KiB limit.
-export const MAX_REQUEST_BODY_BYTES = 256 * 1024 - 1024;
+// Local aggregate bound, including base64 and metadata. Large bodies use BodyChunks;
+// the VM's 256 KiB limit applies to each transport message, not the whole upload.
+export const MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_INLINE_REQUEST_BYTES = 64 * 1024;
+const REQUEST_CHUNK_BYTES = 16 * 1024;
 
 interface Pending {
   queue: BodyQueue;
@@ -132,7 +135,7 @@ export class NoiseConnection {
     } else if (pending.status === undefined) throw new MuseProtocolError('Body arrived before headers');
     if (!pending.queue.push(frame.body)) {
       this.finish(frame.streamId, new MuseError('Response consumer is too slow'));
-      this.transmit(resetFrame(frame.streamId));
+      this.reset(frame.streamId);
       return;
     }
     if (frame.end) this.finish(frame.streamId);
@@ -148,12 +151,44 @@ export class NoiseConnection {
     pending.queue.end(error);
   }
 
-  private transmit(data: Buffer): void {
+  private async transmit(data: Buffer): Promise<void> {
     if (this.dead || !this.sendCipher || this.socket.readyState !== WebSocket.OPEN) throw new MuseError('Muse is not connected');
     if (this.socket.bufferedAmount > 4 * 1024 * 1024) throw new MuseError('Muse outbound buffer is full');
-    // Encode/encrypt/send synchronously so concurrent streams cannot reorder nonces.
     for (const frame of frameChunks(data)) {
-      this.socket.send(this.sendCipher.encrypt(frame), (error) => { if (error) this.fail(new MuseError('Muse send failed')); });
+      // Encrypt and enqueue together: cancellation must never discard encrypted data.
+      // Wait for each write so large uploads cannot flood the outbound buffer.
+      try {
+        if (this.dead) throw new MuseError('Muse connection is closed');
+        await new Promise<void>((resolve, reject) => {
+          this.socket.send(this.sendCipher!.encrypt(frame), (error) => {
+            if (error) reject(new MuseError('Muse send failed'));
+            else resolve();
+          });
+        });
+      } catch (error) {
+        // A failed send may have consumed a nonce; never reuse that connection.
+        this.fail(asError(error));
+        throw error;
+      }
+    }
+  }
+
+  private reset(id: number): void {
+    void this.transmit(resetFrame(id)).catch((error) => this.fail(asError(error)));
+  }
+
+  private async upload(id: number, path: string, encoded: Buffer): Promise<void> {
+    const chunked = encoded.length > MAX_INLINE_REQUEST_BYTES;
+    await this.transmit(requestFrame(id, 'POST', path, chunked ? Buffer.alloc(0) : encoded, {
+      'Content-Type': 'application/json', accept: 'application/x-ndjson',
+      'x-request-id': randomUUID(), 'x-app-id': 'hatch-web',
+    }, !chunked));
+    if (chunked) {
+      for (let offset = 0; offset < encoded.length; offset += REQUEST_CHUNK_BYTES) {
+        if (!this.pending.has(id)) return; // Cancelled, rejected, or disconnected during upload.
+        const part = encoded.subarray(offset, offset + REQUEST_CHUNK_BYTES);
+        await this.transmit(bodyChunkFrame(id, part, offset + part.length === encoded.length));
+      }
     }
   }
 
@@ -161,30 +196,29 @@ export class NoiseConnection {
     if (this.dead) throw new MuseError('Muse connection is closed');
     options.signal?.throwIfAborted();
     if (this.pending.size >= 64) throw new MuseError('Too many concurrent Muse requests');
+    const encoded = Buffer.from(JSON.stringify(body));
+    if (encoded.length > MAX_REQUEST_BODY_BYTES) throw new MuseError('Muse request body is too large');
     const id = this.nextId++;
     const queue = new BodyQueue();
     const close = () => {
       if (!this.pending.has(id)) return;
       this.finish(id, new MuseError('Muse request cancelled'));
-      try { this.transmit(resetFrame(id)); } catch (error) { this.fail(asError(error)); }
+      this.reset(id);
     };
     const status = new Promise<number>((resolve, reject) => {
       const headersTimer = setTimeout(() => {
         this.finish(id, new MuseError('Muse response headers timed out'));
-        try { this.transmit(resetFrame(id)); } catch (error) { this.fail(asError(error)); }
+        this.reset(id);
       }, 20000);
       this.pending.set(id, { queue, resolve, reject, headersTimer,
         cleanup: () => { clearTimeout(headersTimer); options.signal?.removeEventListener('abort', close); },
       });
       options.signal?.addEventListener('abort', close, { once: true });
-      try {
-        const encoded = Buffer.from(JSON.stringify(body));
-        if (encoded.length > MAX_REQUEST_BODY_BYTES) throw new MuseError('Muse request body is too large');
-        this.transmit(requestFrame(id, 'POST', path, encoded, {
-          'Content-Type': 'application/json', accept: 'application/x-ndjson',
-          'x-request-id': randomUUID(), 'x-app-id': 'hatch-web',
-        }));
-      } catch (error) { this.finish(id, asError(error)); }
+      void this.upload(id, path, encoded).catch((error) => {
+        if (!this.pending.has(id)) return;
+        this.finish(id, asError(error));
+        this.reset(id);
+      });
     });
     return { status: await status, body: queue, close };
   }

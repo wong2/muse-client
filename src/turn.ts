@@ -169,12 +169,13 @@ export class MuseTurn {
     const p = event.payload;
     const parent = identifier(p.reply_to_message_id ?? p.parent_message_id);
     const reply = this.messages.get(identifier(p.message_id) ?? '');
-    const linked = !!parent && (this.userIds.has(parent) || this.messages.get(parent)?.bound === true)
-      || reply?.bound === true;
+    const parentLinked = !!parent && (this.userIds.has(parent) || this.messages.get(parent)?.bound === true);
+    // An explicit foreign parent wins over a matching reply or task identifier.
+    if (!this.options.ownsChat && parent && !parentLinked) return [];
+    const linked = parentLinked || reply?.bound === true;
     const task = identifier(p.task_id);
     // Shared chat activity without a proven link cannot complete or stall this request.
     if (!this.options.ownsChat && !linked && !(task && this.runningTasks.has(task))) return [];
-    if (parent && !linked && !this.options.ownsChat) return [];
     const status = string(p.status);
     const activity = typeof p.activity_code === 'string' ? p.activity_code : undefined;
     const terminal = !!status && TERMINAL.has(status);

@@ -76,14 +76,20 @@ export interface ResponseFrame {
   reason?: string;
 }
 
-export function requestFrame(id: number, method: string, path: string, body: Buffer, headers: Record<string, string>): Buffer {
+export function requestFrame(id: number, method: string, path: string, body: Buffer, headers: Record<string, string>, end = true): Buffer {
   const request = Buffer.concat([
     bytes(1, method), bytes(2, path),
     ...Object.entries(headers).map(([k, v]) => bytes(3, Buffer.concat([bytes(1, k), bytes(2, v)]))),
-    bytes(4, body), integer(5, 1),
+    bytes(4, body), integer(5, Number(end)),
   ]);
   // ServiceRequest(service=daemon=0).payload -> ServiceFrame.request
   return bytes(2, Buffer.concat([integer(1, id), bytes(2, request)]));
+}
+
+export function bodyChunkFrame(id: number, body: Buffer, end: boolean): Buffer {
+  return bytes(2, Buffer.concat([integer(1, id), bytes(4, Buffer.concat([
+    bytes(1, body), integer(2, Number(end)),
+  ]))]));
 }
 
 export function resetFrame(id: number): Buffer {

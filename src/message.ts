@@ -1,6 +1,9 @@
 import { MAX_REQUEST_BODY_BYTES } from './connection.js';
 import { MuseError } from './errors.js';
 
+export const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
+const IMAGE_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
+
 export interface ImageAttachment {
   /** Raw image bytes (Buffer is also accepted), not base64 or a URL. */
   data: Uint8Array;
@@ -23,8 +26,7 @@ function fileMimeType(file: File): string {
   if (!file.name.includes('.')) return '';
   const types: Record<string, string> = {
     jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp',
-    gif: 'image/gif', avif: 'image/avif', bmp: 'image/bmp',
-    heic: 'image/heic', heif: 'image/heif', tif: 'image/tiff', tiff: 'image/tiff',
+    gif: 'image/gif',
   };
   return types[file.name.split('.').at(-1)!.toLowerCase()] ?? '';
 }
@@ -41,10 +43,12 @@ export function validateMessage(message: string, images: readonly ImageInput[] =
     const filename = file ? image.name : image.filename;
     const mimeType = file ? fileMimeType(image) : image.mimeType;
     if (typeof filename !== 'string' || !filename.trim()) throw new MuseError('Image filename must not be empty');
-    if (typeof mimeType !== 'string' || !/^image\/[a-z0-9!#$&^_.+\-]+$/i.test(mimeType)) {
-      throw new MuseError('Image MIME type must be an image/* media type; set File.type if it cannot be inferred');
+    if (!IMAGE_MIME_TYPES.has(mimeType)) {
+      throw new MuseError('Images must be JPEG, PNG, GIF or WebP; set File.type if it cannot be inferred');
     }
-    encodedBytes += 4 * Math.ceil((file ? image.size : image.data.byteLength) / 3);
+    const size = file ? image.size : image.data.byteLength;
+    if (size > MAX_IMAGE_BYTES) throw new MuseError('Each image must be 2 MiB or less');
+    encodedBytes += 4 * Math.ceil(size / 3);
     if (encodedBytes > MAX_REQUEST_BODY_BYTES) throw new MuseError('Muse request body is too large; resize or compress images');
   }
 }
@@ -52,7 +56,7 @@ export function validateMessage(message: string, images: readonly ImageInput[] =
 export async function chatRequest(message: string, options: MessageOptions) {
   validateMessage(message, options.images);
   const files = await Promise.all((options.images ?? []).map(async (image) => ({
-    type: 'file',
+    type: 'image',
     mime_type: image instanceof File ? fileMimeType(image) : image.mimeType,
     filename: image instanceof File ? image.name : image.filename,
     data_base64: (image instanceof File ? Buffer.from(await image.arrayBuffer()) : Buffer.from(image.data)).toString('base64'),
@@ -61,7 +65,7 @@ export async function chatRequest(message: string, options: MessageOptions) {
     message, output_modality: 'text',
     ...(options.sessionId ? { session_id: options.sessionId } : {}),
     ...(files.length ? {
-      // Muse ignores the top-level message when file items are present.
+      // Muse ignores the top-level message when items are present.
       items: [
         ...(message.trim() ? [{ type: 'text', text: message }] : []),
         ...files,

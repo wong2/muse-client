@@ -26,6 +26,7 @@ async def handle(ws):
     tx, rx = noise.split()
     assembler = NoiseFrameDecoder()
     resets = set()
+    uploads = {}
 
     async def send(frame, reverse=False):
         chunks = encode_noise_frames(encode_response_envelope(frame))
@@ -41,10 +42,28 @@ async def handle(ws):
         frame = decode_request_envelope(plain)
         if frame.kind == "reset":
             resets.add(frame.stream_id)
+            uploads.pop(frame.stream_id, None)
             continue
-        assert frame.kind == "request"
-        request = frame.value
-        assert request.verb == "POST" and request.end_body
+        if frame.kind == "request":
+            request = frame.value
+            assert request.verb == "POST"
+            assert len(request.body) <= 64 * 1024
+            if not request.end_body:
+                assert not request.body
+                uploads[frame.stream_id] = (request, bytearray(), [])
+                continue
+            body = request.body
+            chunk_sizes = []
+        else:
+            assert frame.kind == "body_chunk"
+            request, body, chunk_sizes = uploads[frame.stream_id]
+            assert 0 < len(frame.value.data) <= 16 * 1024
+            body.extend(frame.value.data)
+            chunk_sizes.append(len(frame.value.data))
+            if not frame.value.end_body:
+                continue
+            del uploads[frame.stream_id]
+            body = bytes(body)
         if request.path == "/disconnect":
             await ws.close()
             return
@@ -69,7 +88,9 @@ async def handle(ws):
             await send(ServiceFrame.response(frame.stream_id, ApplicationResponse(
                 status=200, body=json.dumps({"count": len(resets)}).encode(), end_body=True)))
             continue
-        await send(ServiceFrame.response(frame.stream_id, ApplicationResponse(status=200, body=request.body, end_body=True)))
+        if request.path == "/upload-info":
+            body = json.dumps({"bytes": len(body), "chunks": chunk_sizes}).encode()
+        await send(ServiceFrame.response(frame.stream_id, ApplicationResponse(status=200, body=body, end_body=True)))
 
 
 async def main():

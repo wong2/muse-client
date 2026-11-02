@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { MuseClient, MuseError, MuseHttpError } from '../src/index.js';
 import type { ImageAttachment } from '../src/index.js';
 import { NoiseConnection, MAX_REQUEST_BODY_BYTES } from '../src/connection.js';
+import { MAX_IMAGE_BYTES } from '../src/message.js';
 
 const picture: ImageAttachment = {
   filename: 'photo.jpg', mimeType: 'image/jpeg', data: Buffer.from([0xff, 0xd8, 0xff, 0x00]),
@@ -45,8 +46,8 @@ test('sendMessage sends text and images in one request, preserves bytes and rout
     message, output_modality: 'text', session_id: 'side',
     items: [
       { type: 'text', text: message },
-      { type: 'file', filename: 'photo.jpg', mime_type: 'image/jpeg', data_base64: '/9j/AA==' },
-      { type: 'file', filename: '截图.png', mime_type: 'image/png', data_base64: 'AQID' },
+      { type: 'image', filename: 'photo.jpg', mime_type: 'image/jpeg', data_base64: '/9j/AA==' },
+      { type: 'image', filename: '截图.png', mime_type: 'image/png', data_base64: 'AQID' },
     ],
   });
   assert.equal(h.closed, 1);
@@ -60,7 +61,7 @@ test('text-only requests remain unchanged, and images may be sent without text',
   await h.client.sendMessage('', { images: [picture] });
   assert.deepEqual(h.requests[2]?.body, {
     message: '', output_modality: 'text',
-    items: [{ type: 'file', filename: 'photo.jpg', mime_type: 'image/jpeg', data_base64: '/9j/AA==' }],
+    items: [{ type: 'image', filename: 'photo.jpg', mime_type: 'image/jpeg', data_base64: '/9j/AA==' }],
   });
   await assert.rejects(h.client.sendMessage('  ', { images: [] }), /must not be empty/);
 });
@@ -73,9 +74,9 @@ test('File and raw attachments can be mixed, with explicit or inferred MIME type
   assert.deepEqual(h.requests[0]?.body, {
     message: '', output_modality: 'text',
     items: [
-      { type: 'file', filename: '截图.bin', mime_type: 'image/png', data_base64: 'AQID' },
-      { type: 'file', filename: 'photo.jpg', mime_type: 'image/jpeg', data_base64: '/9j/AA==' },
-      { type: 'file', filename: 'PHOTO.JPG', mime_type: 'image/jpeg', data_base64: 'BAUG' },
+      { type: 'image', filename: '截图.bin', mime_type: 'image/png', data_base64: 'AQID' },
+      { type: 'image', filename: 'photo.jpg', mime_type: 'image/jpeg', data_base64: '/9j/AA==' },
+      { type: 'image', filename: 'PHOTO.JPG', mime_type: 'image/jpeg', data_base64: 'BAUG' },
     ],
   });
 });
@@ -87,7 +88,7 @@ test('invalid and oversized Files are rejected before reading their contents', a
     new File(['data'], '', { type: 'image/jpeg' }),
     new File(['data'], 'unknown.bin'),
     new File(['data'], 'image.jpg', { type: 'text/plain' }),
-    new File([new Uint8Array(200 * 1024)], 'large.jpg'),
+    new File([new Uint8Array(MAX_IMAGE_BYTES + 1)], 'large.jpg'),
   ]) {
     t.mock.method(file, 'arrayBuffer', () => assert.fail('Must validate before reading'));
     await assert.rejects(h.client.sendMessage('', { images: [file] }), MuseError);
@@ -119,6 +120,7 @@ test('invalid images are rejected before any request is sent', async (t) => {
     [{ ...picture, filename: '  ' }],
     [{ ...picture, mimeType: 'text/plain' }],
     [{ ...picture, mimeType: 'image/' }],
+    ...['image/avif', 'image/heic', 'image/bmp', 'image/tiff'].map((mimeType) => [{ ...picture, mimeType }]),
     [{ ...picture, mimeType: 'image/jpeg\n' }],
     [null], 'photo.jpg',
   ]) {
@@ -139,12 +141,26 @@ test('request limit includes base64 expansion, all images, UTF-8 text and metada
     images: [{ ...picture, filename: picture.filename + extra + 'x' }], sessionId: 'side',
   }), /too large/);
   await assert.rejects(h.client.sendMessage('Hello', {
-    images: [{ ...picture, data: Buffer.alloc(200 * 1024) }],
-  }), /too large/);
+    images: [{ ...picture, data: Buffer.alloc(MAX_IMAGE_BYTES + 1) }],
+  }), /2 MiB/);
   await assert.rejects(h.client.sendMessage('Hello', {
-    images: Array.from({ length: 2 }, () => ({ ...picture, data: Buffer.alloc(100 * 1024) })),
+    images: Array.from({ length: 2 }, () => ({ ...picture, data: Buffer.alloc(MAX_IMAGE_BYTES) })),
   }), /too large/);
   assert.equal(h.requests.length, 2);
+});
+
+test('accepts a full 2 MiB image and supported formats from File or raw bytes', async (t) => {
+  const h = await harness(t);
+  const data = Buffer.alloc(MAX_IMAGE_BYTES, 0xab);
+  await h.client.sendMessage('Full size', { images: [{ ...picture, data }] });
+  const body = h.requests[0]!.body as { items: { type: string; data_base64?: string }[] };
+  assert.equal(body.items[1]!.type, 'image');
+  assert.deepEqual(Buffer.from(body.items[1]!.data_base64!, 'base64'), data);
+  await h.client.sendMessage('', { images: [new File([data], 'full.png')] });
+  await h.client.sendMessage('', { images: [
+    new File(['gif'], 'image.GIF'), new File(['webp'], 'image.webp'),
+  ] });
+  assert.equal(h.requests.length, 3);
 });
 
 test('image send respects cancellation and closes a rejected response', async (t) => {
