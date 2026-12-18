@@ -32,6 +32,7 @@ const MAX_TEXT_BYTES = 64 * 1024;
 const TERMINAL = new Set(['completed', 'failed', 'errored', 'cancelled', 'canceled']);
 const MESSAGE_EVENTS = new Set(['delta.message_start', 'delta.text_append', 'delta.message_done', 'message.assistant']);
 const STATUS_EVENTS = new Set(['agent.status', 'task.status']);
+const ASSISTANT_PREFIX = 'assistant-msg-';
 const string = (value: unknown): string | undefined => typeof value === 'string' && value ? value : undefined;
 const clean = (text: string): string => text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
 const record = (value: unknown): Record<string, unknown> | undefined =>
@@ -41,6 +42,13 @@ function identifier(value: unknown): string | undefined {
   if (id && Buffer.byteLength(id) > 512) throw new MuseProtocolError('Muse returned an oversized chat identifier');
   return id;
 }
+
+/** Stable lookup key for an assistant reply in live events and stored transcript rows. */
+export function assistantMessageId(value: unknown): string | undefined {
+  const id = string(value);
+  return id?.startsWith(ASSISTANT_PREFIX) ? id.slice(ASSISTANT_PREFIX.length) || undefined : id;
+}
+
 function eventIds(event: ChatEvent, includeParents = true): Set<string> {
   const ids = new Set<string>();
   const keys = ['message_id', 'id', 'task_id', ...(includeParents ? ['reply_to_message_id', 'parent_message_id'] : [])];
@@ -58,16 +66,22 @@ function acknowledgementIds(ack: ChatAcknowledgement): Set<string> {
   return ids;
 }
 
+function replayKey(id: string): string {
+  if (!id.startsWith('message:')) return id;
+  const key = assistantMessageId(id.slice('message:'.length));
+  return key ? `message:${key}` : id;
+}
+
 /** Bounded replay history. Share across sequential turns in an exclusively owned side chat. */
 export class ReplayScope {
   private readonly ids = new Set<string>();
   constructor(private readonly limit = 2048) {
     if (!Number.isSafeInteger(limit) || limit < 1) throw new MuseError('Replay limit must be a positive integer');
   }
-  has(id: string): boolean { return this.ids.has(id); }
+  has(id: string): boolean { return this.ids.has(replayKey(id)); }
   retire(ids: Iterable<string>): void {
     for (const id of ids) {
-      this.ids.add(id);
+      this.ids.add(replayKey(id));
       if (this.ids.size > this.limit) this.ids.delete(this.ids.values().next().value!);
     }
   }
@@ -80,15 +94,39 @@ export class ReplayScope {
   }
 }
 
-/** Extract only assistant text from a structured transcript. */
-export function transcriptText(value: unknown, messageId?: string): string {
+function readTranscriptText(value: unknown, messageId?: string): string | undefined {
   if (typeof value === 'string') return value;
   const messages = record(value)?.messages;
-  if (!Array.isArray(messages)) return '';
-  const message = messages.map(record).filter((m) => m?.role === 'assistant' && (!messageId || m.id === messageId)).at(-1);
-  if (!Array.isArray(message?.content)) return '';
-  return message.content.map(record).filter((item) => item?.type === 'text' && typeof item.text === 'string')
-    .map((item) => item!.text).join('\n');
+  if (!Array.isArray(messages)) return;
+  const id = assistantMessageId(messageId);
+  if (messageId !== undefined && !id) return;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const row = record(messages[i]);
+    if (row?.role !== 'assistant' || (id && assistantMessageId(row.id) !== id)) continue;
+    if (!Array.isArray(row.content)) {
+      if (id) return;
+      continue;
+    }
+    const texts: string[] = [];
+    for (const block of row.content) {
+      const item = record(block);
+      if (item?.type !== 'text' || string(item.recipient)?.trim().toLowerCase() === 'commentary') continue;
+      if (typeof item.text === 'string' && item.text) texts.push(item.text);
+    }
+    // An empty matching row clears the reply, even if an earlier row had text.
+    if (id || texts.length) return texts.join('\n');
+  }
+}
+
+/** Read the matching assistant row, or the last row with public text when no ID is supplied. */
+export function transcriptText(value: unknown, messageId?: string): string {
+  return readTranscriptText(value, messageId) ?? '';
+}
+
+/** An empty string clears a reply. Only undefined permits keeping previously streamed text. */
+export function finalReplyText(payload: Record<string, unknown>, messageId: string): string | undefined {
+  if (typeof payload.display_text === 'string') return payload.display_text;
+  return readTranscriptText(payload.transcript, messageId) ?? string(payload.content);
 }
 
 /**
@@ -104,6 +142,7 @@ export class MuseTurn {
   private last = performance.now();
   private userIds = new Set<string>();
   private readonly messages = new Map<string, Reply>();
+  private readonly blankPlaceholders = new Set<string>();
   private pending: ChatEvent[] = [];
   private pendingBytes = 0;
   private readonly observed = new Set<string>();
@@ -120,8 +159,10 @@ export class MuseTurn {
   get taskFinished(): boolean { return this.finished; }
   get activityCode(): string | undefined { return this.activity; }
   get lastActivity(): number { return this.last; }
-  /** Snapshot; mutating the returned map cannot change this turn. */
-  get replies(): ReadonlyMap<string, Reply> { return new Map(this.messages); }
+  /** Snapshot keyed by the first wire ID seen for each reply. */
+  get replies(): ReadonlyMap<string, Reply> {
+    return new Map([...this.messages.values()].map((reply) => [reply.messageId, reply]));
+  }
 
   acknowledge(ack: ChatAcknowledgement): TurnEvent[] {
     if (this.acked) throw new MuseError('Turn is already acknowledged');
@@ -168,8 +209,9 @@ export class MuseTurn {
   private status(event: ChatEvent): TurnEvent[] {
     const p = event.payload;
     const parent = identifier(p.reply_to_message_id ?? p.parent_message_id);
-    const reply = this.messages.get(identifier(p.message_id) ?? '');
-    const parentLinked = !!parent && (this.userIds.has(parent) || this.messages.get(parent)?.bound === true);
+    const reply = this.messages.get(assistantMessageId(p.message_id) ?? '');
+    const parentLinked = !!parent && (this.userIds.has(parent)
+      || this.messages.get(assistantMessageId(parent) ?? '')?.bound === true);
     // An explicit foreign parent wins over a matching reply or task identifier.
     if (!this.options.ownsChat && parent && !parentLinked) return [];
     const linked = parentLinked || reply?.bound === true;
@@ -205,13 +247,19 @@ export class MuseTurn {
 
   private message(event: ChatEvent): TurnEvent[] {
     const p = event.payload;
-    const id = identifier(p.message_id ?? event.raw.message_id ?? p.id);
-    if (!id || p.role === 'user' || this.userIds.has(id)) return [];
-    const parent = identifier(p.reply_to_message_id ?? p.parent_message_id);
+    const wireId = string(p.message_id) ?? string(event.raw.message_id) ?? string(p.id);
+    const id = assistantMessageId(wireId);
+    if (!wireId || !id || p.role === 'user' || this.userIds.has(wireId) || this.ignored.has(id)) return [];
     let reply = this.messages.get(id);
-    if (this.ignored.has(id)) return [];
-    if (parent && !this.userIds.has(parent) && !this.messages.has(parent)
-        && !(this.options.ownsChat && parent === id)) {
+    let parent = identifier(p.reply_to_message_id ?? p.parent_message_id);
+    const parentId = assistantMessageId(parent);
+    if (parentId === id) {
+      // A self-parented fragment can continue an existing reply, but cannot establish ownership.
+      if (!reply && !this.options.ownsChat) return [];
+      parent = undefined;
+    }
+    const parentReply = parentId && parent ? this.messages.get(parentId) : undefined;
+    if (parent && !this.userIds.has(parent) && !parentReply) {
       if (!reply) {
         this.ignored.add(id);
         if (this.ignored.size > 256) this.ignored.delete(this.ignored.values().next().value!);
@@ -220,28 +268,36 @@ export class MuseTurn {
     }
     if (!reply) {
       if (this.messages.size >= 32) throw new MuseProtocolError('Too many messages for one turn');
-      reply = { type: 'reply', messageId: id, text: '', streamed: '', done: false, bound: false };
+      reply = { type: 'reply', messageId: wireId, text: '', streamed: '', done: false, bound: false };
     }
     const bound = reply.bound || !!this.options.ownsChat || !!parent
-      && (this.userIds.has(parent) || this.messages.get(parent)?.bound === true);
+      && (this.userIds.has(parent) || parentReply?.bound === true);
     let { text, streamed, done } = reply;
     if (event.event === 'delta.text_append' && typeof p.text === 'string' && !done) {
       const delta = clean(p.text);
       text += delta; streamed += delta;
     }
-    if (event.event === 'delta.message_done' || event.event === 'message.assistant') {
-      let final: unknown = p.display_text;
-      if (typeof final !== 'string') {
-        final = transcriptText(p.transcript, id);
-        if (!final && typeof p.transcript !== 'string') final = p.content;
+    const row = event.event === 'message.assistant';
+    if (row || (event.event === 'delta.message_done' && (!done || this.blankPlaceholders.has(id)))) {
+      const ready = !row || p.display_text_ready !== false;
+      const final = finalReplyText(p, wireId);
+      if (final !== undefined && (ready || (!done && final))) text = clean(final);
+      if (ready) {
+        done = true;
+        // Preserve the late-text grace period for whitespace-only content after task completion.
+        // Never reopen a reply emptied by display_text or by its transcript.
+        if (!row && this.finished && p.display_text == null && p.transcript == null && final && !final.trim()) {
+          this.blankPlaceholders.add(id);
+        } else {
+          this.blankPlaceholders.delete(id);
+        }
       }
-      if (typeof final === 'string') text = clean(final);
-      if (event.event === 'delta.message_done' || p.display_text_ready !== false) done = true;
     }
+    if (reply.done && reply.bound === bound && reply.text === text) return [];
     if (Buffer.byteLength(text) > MAX_TEXT_BYTES || Buffer.byteLength(streamed) > MAX_TEXT_BYTES) {
       throw new MuseProtocolError('Muse returned more than 64 KiB of reply text');
     }
-    const next: Reply = Object.freeze({ type: 'reply', messageId: id, text, streamed, done, bound });
+    const next: Reply = Object.freeze({ type: 'reply', messageId: reply.messageId, text, streamed, done, bound });
     this.messages.set(id, next);
     if (bound) this.last = performance.now();
     return [next];

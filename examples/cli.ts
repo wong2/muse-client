@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
 import { createInterface } from 'node:readline';
-import { MuseAccount, MuseClient } from '../src/index.js';
+import { assistantMessageId, finalReplyText, MuseAccount, MuseClient } from '../src/index.js';
 import type { ChatEvent, Reply } from '../src/index.js';
-import { defaultCredentialsDirectory, loadCredentials, saveCredentials, unpair } from '../src/credentials.js';
+import { defaultCredentialsDirectory, loadAccountOptions, unpair } from '../src/credentials.js';
 
 const HELP = `Muse CLI example
 
@@ -33,21 +33,23 @@ Pairing requires macOS and Xcode Command Line Tools.
 
 function printEvent(event: ChatEvent, seen: Map<string, string>): void {
   const p = event.payload;
-  const id = String(p.message_id ?? event.raw.message_id ?? p.id ?? '');
-  if (!id) return;
+  const wireId = p.message_id ?? event.raw.message_id ?? p.id;
+  const id = assistantMessageId(wireId);
+  if (!id || typeof wireId !== 'string' || p.role === 'user') return;
   if (event.event === 'delta.text_append' && typeof p.text === 'string') {
     if (!seen.has(id)) process.stdout.write('\nMuse: ');
     process.stdout.write(p.text);
     seen.set(id, (seen.get(id) ?? '') + p.text);
   } else if (event.event === 'delta.message_done' || event.event === 'message.assistant') {
     if (event.event === 'message.assistant' && p.display_text_ready === false) return;
-    const text = typeof p.display_text === 'string' ? p.display_text : typeof p.content === 'string' ? p.content : '';
     const previous = seen.get(id);
-    if (previous === undefined) { process.stdout.write(`\nMuse: ${text}\n`); }
-    else if (text && text !== previous) {
+    const text = finalReplyText(p, wireId) ?? previous ?? '';
+    if (previous === undefined) {
+      if (text) process.stdout.write(`\nMuse: ${text}\n`);
+    } else if (text && text !== previous) {
       process.stdout.write(text.startsWith(previous) ? `${text.slice(previous.length)}\n` : `\nMuse (final): ${text}\n`);
     } else if (event.event === 'delta.message_done') process.stdout.write('\n');
-    seen.set(id, text || previous || '');
+    seen.set(id, text);
   }
   if (seen.size > 1000) seen.delete(seen.keys().next().value!);
 }
@@ -89,10 +91,8 @@ async function main(): Promise<void> {
     await runPairCommand(directory, values['sdk-token-file'], values.probe);
     return;
   }
-  const credentials = await loadCredentials(directory);
-  const options = { credentials, vmId: values.vm,
-    onWarning: (message: string) => console.error(`Warning: ${message}`),
-    onCredentials: (next: typeof credentials) => saveCredentials(next, directory) };
+  const options = { ...await loadAccountOptions(directory), vmId: values.vm,
+    onWarning: (message: string) => console.error(`Warning: ${message}`) };
   if (command === 'vms') {
     const vms = await new MuseAccount(options).listVMs();
     // Explicit projection: never print VM bearer tokens.

@@ -10,33 +10,47 @@ export interface ChatEvent {
   raw: Record<string, unknown>;
 }
 
+/** A single buffered chunk can contain multiple events. Stop even between those events on explicit cancellation. */
+type ChatBody = AsyncIterable<Buffer> & { throwIfCancelled?(): void };
+
 /** Internal NDJSON decoder: preserves split UTF-8 characters and ignores replayed sequences. */
-export async function* decodeChatEvents(body: AsyncIterable<Buffer>): AsyncGenerator<ChatEvent> {
+export async function* decodeChatEvents(body: ChatBody): AsyncGenerator<ChatEvent> {
   const decoder = new TextDecoder('utf-8', { fatal: true });
   let buffer = '';
-  let sequence = 0;
+  // Chat rows and live deltas have independent sequences. An assistant row can
+  // also arrive after a newer user row, so each role needs its own cursor.
+  const sequences = { 'message.user': 0, 'message.assistant': 0, live: 0 };
   function parse(line: string): ChatEvent | undefined {
-    if (!line.trim()) return;
     if (Buffer.byteLength(line) > 1024 * 1024) throw new MuseProtocolError('Chat event exceeds size limit');
+    if (!line.trim()) return;
     const raw = object(JSON.parse(line));
     if (raw.type !== 'event') return;
+    const event = requiredString(raw.event, 'event name');
     if (typeof raw.seq === 'number' && raw.seq > 0) {
-      if (raw.seq <= sequence) return;
-      sequence = raw.seq;
+      const stream = event === 'message.user' || event === 'message.assistant' ? event : 'live';
+      if (raw.seq <= sequences[stream]) return;
+      sequences[stream] = raw.seq;
     }
-    return { type: 'event', event: requiredString(raw.event, 'event name'),
+    return { type: 'event', event,
       seq: typeof raw.seq === 'number' ? raw.seq : undefined, payload: object(raw.payload ?? {}), raw };
   }
   for await (const chunk of body) {
-    buffer += decoder.decode(chunk, { stream: true });
-    let offset: number;
-    while ((offset = buffer.indexOf('\n')) >= 0) {
-      const event = parse(buffer.slice(0, offset));
-      buffer = buffer.slice(offset + 1);
+    // Decode one line at a time so malformed UTF-8 cannot hide earlier valid lines.
+    let start = 0;
+    let end: number;
+    while ((end = chunk.indexOf('\n', start)) >= 0) {
+      body.throwIfCancelled?.();
+      const event = parse(buffer + decoder.decode(chunk.subarray(start, end)));
+      buffer = '';
+      start = end + 1;
       if (event) yield event;
     }
+    body.throwIfCancelled?.();
+    buffer += decoder.decode(chunk.subarray(start), { stream: true });
     if (Buffer.byteLength(buffer) > 1024 * 1024) throw new MuseProtocolError('Chat event exceeds size limit');
   }
+  // Only a clean end can delimit a final line without a newline.
+  body.throwIfCancelled?.();
   buffer += decoder.decode();
   const last = parse(buffer);
   if (last) yield last;

@@ -92,6 +92,7 @@ export class PairingController {
         sdkTokenHint: this.options.sdkToken?.trim().slice(0, 12),
         apiUrl: typeof command.api_url_v2 === 'string' ? command.api_url_v2 || undefined : undefined,
         noiseHost: typeof command.noise_host === 'string' ? command.noise_host || undefined : undefined,
+        preferredVmId: typeof command.preferred_vm_id === 'string' ? command.preferred_vm_id || undefined : undefined,
         savedAt: Math.floor(Date.now() / 1000),
       };
       this.status('wifi_connecting');

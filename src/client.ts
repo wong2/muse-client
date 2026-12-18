@@ -1,4 +1,4 @@
-import { MuseAccount, object, requiredString } from './api.js';
+import { MuseAccount, NOISE_HOST, object, requiredString } from './api.js';
 import type { AccountOptions, MuseVM } from './api.js';
 import { NoiseConnection } from './connection.js';
 import { MuseError, MuseHttpError, MuseProtocolError } from './errors.js';
@@ -18,7 +18,11 @@ export interface ChatAcknowledgement {
   replyToMessageId?: string;
   raw: Record<string, unknown>;
 }
-export interface ConnectOptions extends AccountOptions { vmId?: string }
+export interface ConnectOptions extends AccountOptions {
+  vmId?: string;
+  /** Called after discovery, before each WebSocket attempt, including when the connection later fails. */
+  onVMSelected?: (vm: Omit<MuseVM, 'authToken'>, account: MuseAccount) => void;
+}
 export interface SendOptions extends MessageOptions { signal?: AbortSignal }
 export interface SubscribeOptions { sessionId?: string; signal?: AbortSignal }
 
@@ -35,15 +39,16 @@ export class MuseClient {
     const account = new MuseAccount(options);
     for (let attempt = 0; ; attempt++) {
       const vms = await account.listVMs();
-      const vm = options.vmId ? vms.find((v) => v.id === options.vmId) : vms.find((v) => v.isDefault) ?? vms[0];
+      const preferred = account.credentials.preferredVmId;
+      const vm = options.vmId ? vms.find((v) => v.id === options.vmId)
+        : vms.find((v) => v.id === preferred) ?? vms.find((v) => v.isDefault) ?? vms[0];
       if (!vm) throw new MuseError(options.vmId ? 'Requested Muse VM was not found' : 'No Muse VM available');
-      const host = account.credentials.noiseHost || 'hatch.metaaivm.com';
-      // noiseHost is a host[:port], never a URL or path.
-      if (/[\s/@?#\\]/.test(host)) throw new MuseError('Invalid Noise host');
+      const host = account.credentials.noiseHost || NOISE_HOST;
+      const { authToken, ...publicVM } = vm;
+      options.onVMSelected?.({ ...publicVM }, account);
       const url = `wss://${host}/v1/noise?vm_id=${encodeURIComponent(vm.id)}`;
       try {
-        const connection = await NoiseConnection.connect(url, vm.authToken);
-        const { authToken: _, ...publicVM } = vm;
+        const connection = await NoiseConnection.connect(url, authToken);
         return new MuseClient(connection, publicVM);
       } catch (error) {
         // Edge credentials can expire separately from the device token.

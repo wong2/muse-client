@@ -87,11 +87,10 @@ After pairing:
 
 ```ts
 import { MuseClient } from 'muse-client';
-import { loadCredentials, saveCredentials } from 'muse-client/credentials';
+import { loadAccountOptions } from 'muse-client/credentials';
 
 const client = await MuseClient.connect({
-  credentials: await loadCredentials(),
-  onCredentials: saveCredentials,
+  ...await loadAccountOptions(),
   onWarning: console.warn,
 });
 
@@ -126,13 +125,46 @@ try {
 - A new side chat must be created by sending its first message with
   `sendMessage(message, { sessionId })` before subscribing. `chat()` does not
   create a new side chat.
-- Persist refreshed credentials with `onCredentials`. Avoid concurrent processes
-  sharing the same credentials. The SDK does not automatically reconnect or resend.
+- The SDK does not automatically reconnect or resend. Load fresh account options
+  for each connection attempt.
 
 For raw events, use `subscribe()` and `sendMessage()` directly; subscribe before
 sending and pass the same `sessionId` to both. Raw subscriptions may include other
 clients' activity. A slow consumer exceeding its 4 MiB response buffer fails and
 resets only that request, leaving other streams on the connection usable.
+Replay filtering tracks separate sequences for user messages, assistant messages,
+and live events. A remote failure allows complete buffered events to drain before
+the iterator throws. Explicit cancellation stops delivery immediately.
+
+When combining live events and stored replies, use `assistantMessageId(wireId)`
+as the lookup key. Pass the original ID to `finalReplyText(payload, wireId)`.
+It prefers display text, then the matching assistant transcript without commentary,
+then nonempty content. An empty string clears earlier text. Only `undefined`
+allows falling back to streamed text. Wait for `display_text_ready` when an
+assistant row explicitly sets it to false.
+
+### Credentials and VM selection
+
+`loadAccountOptions(directory?)` records a refresh attempt before contacting Muse
+and saves the rotated credentials atomically. If the process exits or the outcome
+is uncertain, clients using the same directory defer reuse of that refresh token
+for five minutes from the start of the attempt. The private
+`.muse-client-rotation.json` file contains a token fingerprint, timestamp and
+attempt ID. Keep the pairing directory private and writable. For custom storage,
+provide `credentials` and persist refreshed tokens with `onCredentials`. Use
+`withRefresh` to coordinate refreshes across processes sharing that store.
+
+An explicit `vmId` takes precedence. Otherwise the SDK selects the VM preferred
+during pairing, then the default VM, then the first available VM.
+`onVMSelected(vm, account)` runs before the WebSocket handshake and exposes the
+VM state when available. `account.wakeVM(vm.id, signal?)` makes one wake request
+and returns the HTTP status, headers, and success flag. Callers handle backoff.
+If the service refuses device credentials, open the Muse app to wake the VM.
+
+By default the client accepts only the Muse production API origins
+(`https://api.muse.ai` and `https://hatch-api.meta.ai`) and Noise host
+(`hatch.metaaivm.com`). Set `allowCustomServers: true` only for trusted custom
+servers that may receive your credentials.
 
 ### Sending images
 
@@ -211,12 +243,12 @@ Times passed to `complete(now)` use `performance.now()` milliseconds.
 
 | Import | Exports |
 | --- | --- |
-| `muse-client` | `MuseClient`, `MuseAccount`, `MuseTurn`, `ReplayScope`, `transcriptText` |
-| `muse-client/credentials` | `loadCredentials`, `saveCredentials`, `unpair` |
+| `muse-client` | `MuseClient`, `MuseAccount`, `MuseTurn`, `ReplayScope`, `transcriptText`, `assistantMessageId`, `finalReplyText` |
+| `muse-client/credentials` | `loadAccountOptions`, `loadCredentials`, `saveCredentials`, `unpair` |
 | `muse-client/pairing` | `pairMacOS`, `buildPairingHelper`, `validateSDKToken` |
 
 `MuseClient` provides `connect`, `chat`, `sendMessage`, `subscribe`, and `close`.
-`MuseAccount` provides `listVMs` and `refresh`.
+`MuseAccount` provides `listVMs`, `refresh`, and `wakeVM`.
 Both accept `onWarning` to report an SDK token change since pairing. The warning
 does not block chat or trigger a token refresh.
 

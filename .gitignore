@@ -8,6 +8,9 @@ dist/
 __pycache__/
 *.pyc
 pairing.json
+pairing.json.*.tmp
+.muse-client-rotation.json
+.muse-client-rotation.json.*.tmp
 !tests/fixtures/pairing.json
 identity.json
 sdk_token

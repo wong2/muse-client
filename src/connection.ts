@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
+import { USER_AGENT } from './api.js';
 import { MuseError, MuseHttpError, MuseProtocolError } from './errors.js';
 import { CipherState, NoiseInitiator } from './noise/crypto.js';
 import { FrameAssembler, frameChunks, requestFrame, bodyChunkFrame, resetFrame, responseFrame } from './noise/wire.js';
@@ -10,6 +11,8 @@ class BodyQueue implements AsyncIterable<Buffer> {
   private ended = false;
   private error?: Error;
   private wake?: () => void;
+  constructor(readonly throwIfCancelled: () => void) {}
+
   push(chunk: Buffer): boolean {
     if (!chunk.length || this.ended) return true;
     if (this.size + chunk.length > 4 * 1024 * 1024) return false;
@@ -20,14 +23,20 @@ class BodyQueue implements AsyncIterable<Buffer> {
   }
   end(error?: Error): void {
     this.ended = true; this.error = error;
-    if (error) { this.chunks = []; this.size = 0; }
     this.wake?.();
+  }
+  discard(): void {
+    this.chunks = [];
+    this.size = 0;
   }
   async *[Symbol.asyncIterator](): AsyncGenerator<Buffer> {
     while (true) {
-      if (this.error) throw this.error;
+      // A remote failure follows data already received. Never turn it into a
+      // clean EOF: callers must not accept a partial acknowledgement.
+      this.throwIfCancelled();
       const chunk = this.chunks.shift();
       if (chunk) { this.size -= chunk.length; yield chunk; }
+      else if (this.error) throw this.error;
       else if (this.ended) return;
       else await new Promise<void>((resolve) => { this.wake = resolve; });
     }
@@ -62,6 +71,7 @@ export class NoiseConnection {
   private readonly pending = new Map<number, Pending>();
   private nextId = 1;
   private dead = false;
+  private closedByClient = false;
   private heartbeat?: ReturnType<typeof setInterval>;
   private pong = true;
   private constructor(private readonly socket: WebSocket) {}
@@ -69,7 +79,7 @@ export class NoiseConnection {
   static connect(url: string, token: string): Promise<NoiseConnection> {
     return new Promise((resolve, reject) => {
       const socket = new WebSocket(url, {
-        headers: { Authorization: `Bearer ${token}`, 'User-Agent': 'muse-client/0.1.0' },
+        headers: { Authorization: `Bearer ${token}`, 'User-Agent': USER_AGENT },
         handshakeTimeout: 20000, maxPayload: 4 * 1024 * 1024,
         perMessageDeflate: false, followRedirects: false,
       });
@@ -199,8 +209,15 @@ export class NoiseConnection {
     const encoded = Buffer.from(JSON.stringify(body));
     if (encoded.length > MAX_REQUEST_BODY_BYTES) throw new MuseError('Muse request body is too large');
     const id = this.nextId++;
-    const queue = new BodyQueue();
+    let cancelled = false;
+    const queue = new BodyQueue(() => {
+      // A stream can still be draining after finish() removes its abort listener.
+      if (cancelled || options.signal?.aborted) throw new MuseError('Muse request cancelled');
+      if (this.closedByClient) throw new MuseError('Muse connection closed by client');
+    });
     const close = () => {
+      cancelled = true;
+      queue.discard();
       if (!this.pending.has(id)) return;
       this.finish(id, new MuseError('Muse request cancelled'));
       this.reset(id);
@@ -230,7 +247,11 @@ export class NoiseConnection {
     for (const id of this.pending.keys()) this.finish(id, error);
     this.socket.terminate();
   }
-  close(): void { this.fail(new MuseError('Muse connection closed by client')); }
+  close(): void {
+    this.closedByClient = true;
+    for (const { queue } of this.pending.values()) queue.discard();
+    this.fail(new MuseError('Muse connection closed by client'));
+  }
 }
 
 function asError(error: unknown): Error { return error instanceof Error ? error : new MuseError('Muse protocol failed'); }
