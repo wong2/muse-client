@@ -266,6 +266,29 @@ bun run build
 The optional upstream interoperability test requires `MUSE_GADGET_SDK` and
 `MUSE_TEST_PYTHON`; it is skipped when these are unset.
 
+### Publishing to npm
+
+After merging `.github/workflows/publish.yml`, configure an
+[npm trusted publisher](https://docs.npmjs.com/trusted-publishers/) once for
+`muse-client`. With npm 11.15 or later, sign in as a maintainer and run
+
+```sh
+npm trust github muse-client --repo wong2/muse-client --file publish.yml --allow-publish
+```
+
+For a stable release, start on an up-to-date, clean `main` and choose the
+appropriate version bump. For example, to release a patch, run
+
+```sh
+npm version patch
+git push origin main --follow-tags
+```
+
+Pushing a new `vX.Y.Z` tag triggers the workflow. It checks the tag against
+`package.json`, runs `prepublishOnly` (typecheck, tests, build), and packs the
+tarball. A separate job publishes that tarball using OIDC. No `NPM_TOKEN` is
+needed.
+
 ## License
 
 Apache-2.0; see `LICENSE` and `NOTICE`. This project is unofficial and is not
